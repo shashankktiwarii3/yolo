@@ -2168,9 +2168,9 @@ class GatedInject(nn.Module):
 
 
 class P3Skip(nn.Module):
-    """Computationally matched P3 residual injection control."""
+    """Computationally matched stride-8 residual injection."""
 
-    def __init__(self, c_target, c_source):
+    def __init__(self, c_source, c_target):
         super().__init__()
 
         self.proj = Conv(
