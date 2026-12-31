@@ -2165,3 +2165,21 @@ class GatedInject(nn.Module):
         target, source = x[0], x[1]
         g = torch.sigmoid(self.gate(source))        # (B, c1, H, W) in [0,1]
         return target + self.proj(g * source)       # gated, then projected
+
+
+class P3Skip(nn.Module):
+    """Computationally matched P3 residual injection control."""
+
+    def __init__(self, c_target, c_source):
+        super().__init__()
+
+        self.proj = Conv(
+            c_source,
+            c_target,
+            k=3,
+            s=1
+        )
+
+    def forward(self, x):
+        target, source = x
+        return target + self.proj(source)
