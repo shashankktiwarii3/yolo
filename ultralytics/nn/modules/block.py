@@ -2183,3 +2183,101 @@ class P3Skip(nn.Module):
     def forward(self, x):
         target, source = x
         return target + self.proj(source)
+
+
+
+"""P3-conditioned pairwise P2 mixing for the S4I ablation at layer 15.
+
+Constructor order is (source channels, target channels). Forward input order is
+[target, source]. Use the default 'p3' mode for the proposed experiment.
+Requires torch and ultralytics. See the accompanying kit for YOLO integration.
+"""
+import torch
+from torch import nn
+from torch.nn import functional as F
+from ultralytics.nn.modules.conv import Conv
+
+
+class PairwiseInject(nn.Module):
+    """Condition six symmetric pairwise transfers on the current neck P3 cell.
+
+    For each group of channels, a 1x1 convolution predicts six signed weights
+    for each 2x2 tile of P2. The same weight acts on the two ends of an edge
+    with opposite updates. This preserves each channel's tile mean BEFORE
+    projection. It imposes no such constraint on the learned projection.
+    """
+
+    def __init__(self, c1, c2, groups=8, guide="p3"):
+        super().__init__()
+        if groups < 1 or c1 % groups:
+            raise ValueError("groups must be a positive divisor of the P2 channel count")
+        if guide not in ("p3", "p2"):
+            raise ValueError("guide must be 'p3' (main) or 'p2' (matched control)")
+        if guide == "p2" and 4 * c1 != c2:
+            raise ValueError("The matched control requires target channels = 4 * source channels")
+        self.c1, self.c2, self.groups, self.guide = c1, c2, groups, guide
+        # Keep B1's projection, including its parameter names and initialization.
+        self.proj = Conv(c1, c2, k=3, s=2)
+        # In a normal CPU-built YOLO graph this keeps downstream RNG identical
+        # to B1. Zero logits give the identity with a nonzero tanh derivative.
+        with torch.random.fork_rng(devices=[]):
+            self.router = nn.Conv2d(c2, 6 * groups, kernel_size=1, bias=True)
+        nn.init.zeros_(self.router.weight)
+        nn.init.zeros_(self.router.bias)
+
+    def mix(self, target, source):
+        b, _, h, w = target.shape
+        if not torch.jit.is_tracing() and not torch.compiler.is_compiling():
+            if (source.shape != (b, self.c1, 2 * h, 2 * w)
+                    or target.shape[1] != self.c2):
+                raise ValueError(f"Expected P3 [B,{self.c2},H,W], P2 [B,{self.c1},2H,2W]. "
+                                 f"Got {tuple(target.shape)}, {tuple(source.shape)}")
+        g, d = self.groups, self.c1 // self.groups
+        # Each input channel becomes [top-left, top-right, bottom-left, bottom-right].
+        tiles = F.pixel_unshuffle(source, 2)
+        guide = target if self.guide == "p3" else tiles
+        weights = (self.router(guide).tanh() * 0.125).to(source.dtype)
+        w01, w02, w03, w12, w13, w23 = weights.reshape(b, 6, g, 1, h, w).unbind(1)
+        x0, x1, x2, x3 = tiles.reshape(b, g, d, 4, h, w).unbind(3)
+
+        # Positive coefficients increase contrast. Negative ones smooth it.
+        f01 = w01 * (x0 - x1)
+        f02 = w02 * (x0 - x2)
+        f03 = w03 * (x0 - x3)
+        f12 = w12 * (x1 - x2)
+        f13 = w13 * (x1 - x3)
+        f23 = w23 * (x2 - x3)
+        y0 = x0 + (f01 + f02 + f03)
+        y1 = x1 + (f12 + f13 - f01)
+        y2 = x2 + (f23 - f02 - f12)
+        y3 = x3 - (f03 + f13 + f23)
+        mixed = torch.stack((y0, y1, y2, y3), dim=3)
+        return F.pixel_shuffle(mixed.reshape(b, self.c1 * 4, h, w), 2)
+
+    def forward(self, x):
+        target, source = x
+        return target + self.proj(self.mix(target, source))
+
+
+class PlainP2Control(nn.Module):
+    """B1. The name avoids colliding with an existing P2Skip implementation."""
+
+    def __init__(self, c1, c2):
+        super().__init__()
+        self.proj = Conv(c1, c2, k=3, s=2)
+
+    def forward(self, x):
+        target, source = x
+        return target + self.proj(source)
+
+
+class PlainP3Control(nn.Module):
+    """Same projection budget as B1 when connected to L3 (64 channels)."""
+
+    def __init__(self, c1, c2):
+        super().__init__()
+        self.proj = Conv(c1, c2, k=3, s=1)
+
+    def forward(self, x):
+        target, source = x
+        return target + self.proj(source)
