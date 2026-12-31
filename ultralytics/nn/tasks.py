@@ -10,8 +10,6 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from ultralytics.nn.modules.block import P3Skip, PairwiseInject, HighFreqInject, P2Skip, LearnInject, LapInitInject, GatedInject
-
 from ultralytics.nn.autobackend import check_class_names
 from ultralytics.nn.modules import (
     AIFI,
@@ -99,6 +97,86 @@ from ultralytics.utils.torch_utils import (
     smart_inference_mode,
     time_sync,
 )
+
+
+# ContextP2 native v1 | head | 2027-01-01
+from ultralytics.nn.modules.block import ContextP2Skip
+
+
+class _ContextP2Fine(Detect):
+    """Build a temporary P2 tower pair independent of Detect.legacy global state."""
+    legacy = False
+
+
+class ContextP2Detect(Detect):
+    """Keep B1's P3-P5 towers and add stride-4 prediction with branch-specific context."""
+
+    legacy = False
+
+    def __init__(self, nc, mode, reg_max, end2end, ch):
+        if tuple(ch) != (64, 128, 128, 256) or reg_max != 1 or not end2end:
+            raise ValueError("ContextP2 expects nano S4I channels [64,128,128,256], reg_max=1, end2end=True.")
+        if mode not in ("context", "neck", "side"):
+            raise ValueError("Use context, neck or side.")
+        # Stock Detect determines hidden widths from ch[0]. Build the three
+        # unchanged P3-P5 towers first so they retain their original widths.
+        super().__init__(nc=nc, reg_max=reg_max, end2end=True, ch=tuple(ch[1:]))
+        self.mode = mode
+        fine_c = ch[0]
+        with torch.random.fork_rng(devices=[]):
+            self.reduce = Conv(ch[1], fine_c, 1)
+            self.refine = C3k2(2 * fine_c, fine_c, n=1, c3k=True, e=0.5)
+            fine = _ContextP2Fine(nc=nc, reg_max=reg_max, end2end=True, ch=(fine_c,))
+            for name in ("cv2", "cv3", "one2one_cv2", "one2one_cv3"):
+                getattr(self, name).insert(0, getattr(fine, name)[0])
+            self.phase = self.one2one_phase = None
+            if mode != "side":
+                hidden = self.cv3[0][-1].in_channels
+                self.phase = nn.Conv2d(ch[1], 4 * hidden, 1, bias=False)
+                nn.init.zeros_(self.phase.weight)
+                self.one2one_phase = deepcopy(self.phase)
+        self.nl = len(ch)
+        self.stride = torch.zeros(self.nl)
+        # DetectionModel probes this head and initializes all four bias priors.
+
+    @property
+    def one2many(self):
+        return dict(box_head=self.cv2, cls_head=self.cv3, phase=self.phase)
+
+    @property
+    def one2one(self):
+        return dict(box_head=self.one2one_cv2, cls_head=self.one2one_cv3, phase=self.one2one_phase)
+
+    def forward(self, x):
+        s2, p3, p4, p5 = x
+        up = nn.functional.interpolate(self.reduce(p3), scale_factor=2, mode="nearest")
+        p2 = self.refine(torch.cat((s2, up), dim=1))
+        # Parent handles the O2O detach, decoding, top-k and export behavior.
+        return super().forward([p2, p3, p4, p5])
+
+    def forward_head(self, x, box_head=None, cls_head=None, phase=None):
+        if box_head is None or cls_head is None:
+            return {}  # fused E2E inference removed the one-to-many towers
+        if phase is None:
+            return super().forward_head(x, box_head, cls_head)
+        h3 = cls_head[1][1](cls_head[1][0](x[1]))
+        guide = h3 if self.mode == "context" else x[1]
+        correction = nn.functional.pixel_shuffle(phase(guide), 2)
+        h2 = cls_head[0][0](x[0]) + correction
+        scores = (
+            cls_head[0][2](cls_head[0][1](h2)),
+            cls_head[1][2](h3),
+            cls_head[2](x[2]),
+            cls_head[3](x[3]),
+        )
+        boxes = [tower(x[i]).flatten(2) for i, tower in enumerate(box_head)]
+        return {"boxes": torch.cat(boxes, dim=2),
+                "scores": torch.cat([s.flatten(2) for s in scores], dim=2), "feats": x}
+
+    def fuse(self):
+        super().fuse()
+        self.phase = None  # keep the one2one phase projection
+# End ContextP2 head
 
 
 class BaseModel(torch.nn.Module):
@@ -1636,12 +1714,7 @@ def parse_model(d, ch, verbose=True):
                 with contextlib.suppress(ValueError):
                     args[j] = locals()[a] if a in locals() else ast.literal_eval(a)
         n = n_ = max(round(n * depth), 1) if n > 1 else n  # depth gain
-        if m in {P3Skip, PairwiseInject, HighFreqInject, P2Skip, LearnInject, LapInitInject, GatedInject}:
-            c1 = ch[f[1]]
-            c2 = ch[f[0]]
-            args = [c1, c2, *args]     # <-- append YAML flags so [use_gate, use_unsharp] flow through
-
-        elif m in base_modules:
+        if m in base_modules:
             c1, c2 = ch[f], args[0]
             if c2 != nc:  # if c2 != nc (e.g., Classify() output)
                 c2 = make_divisible(min(c2, max_channels) * width, 8)
@@ -1675,6 +1748,18 @@ def parse_model(d, ch, verbose=True):
             c2 = args[1] if args[3] else args[1] * 4
         elif m is torch.nn.BatchNorm2d:
             args = [ch[f]]
+        # ContextP2 native v1 | parser | 2027-01-01
+        elif m is ContextP2Skip:
+            if len(f) != 2 or n != 1 or args:
+                raise ValueError("ContextP2Skip expects [[target, source], 1, ContextP2Skip, []].")
+            c2 = ch[f[0]]
+            args = [ch[f[1]], c2]
+        elif m is ContextP2Detect:
+            if len(f) != 4 or n != 1 or len(args) != 2:
+                raise ValueError("ContextP2Detect expects four inputs and [nc, mode].")
+            c2 = ch[f[-1]]
+            args = [*args, reg_max, end2end, [ch[j] for j in f]]
+        # End ContextP2 parser
         elif m is Concat:
             c2 = sum(ch[x] for x in f)
         elif m in frozenset(
